@@ -7,7 +7,7 @@
 			"path": "f50/main"
 		},
 		"depends": {
-			"acl": [ "luci-app-f50" ]
+			"acl": [ "luci-app-f50-ctl" ]
 		}
 	}
 }

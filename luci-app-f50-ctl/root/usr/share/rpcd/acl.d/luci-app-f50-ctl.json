@@ -1,5 +1,5 @@
 {
-	"luci-app-f50": {
+	"luci-app-f50-ctl": {
 		"description": "Grant access to ZTE F50 monitoring and watchdog controls",
 		"read": {
 			"ubus": {

@@ -1,5 +1,5 @@
 #!/usr/bin/ucode
-/* Zero-Python backend controller for luci-app-f50 (ZTE F50 B16 firmware).
+/* Zero-Python backend controller for luci-app-f50-ctl (ZTE F50 B16 firmware).
  * Phase 1 (read-only integration): get-config, save-config, status, test, logs, clear-logs.
  * Requires only OpenWrt built-in ucode (+fs, +digest, +math) and curl.
  *
