@@ -1,0 +1,125 @@
+name: Build ImmortalWrt Packages
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "luci-app-f50-ctl/**"
+      - ".github/workflows/build.yml"
+    tags:
+      - "v*"
+  pull_request:
+    paths:
+      - "luci-app-f50-ctl/**"
+      - ".github/workflows/build.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ${{ matrix.name }} (${{ matrix.pkg_ext }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: immortalwrt-24.10
+            pkg_ext: ipk
+            sdk_url: https://downloads.immortalwrt.org/releases/24.10.7/targets/x86/64/immortalwrt-sdk-24.10.7-x86-64_gcc-13.3.0_musl.Linux-x86_64.tar.zst
+          - name: immortalwrt-25.12
+            pkg_ext: apk
+            sdk_url: https://downloads.immortalwrt.org/releases/25.12.2/targets/x86/64/immortalwrt-sdk-25.12.2-x86-64_gcc-14.3.0_musl.Linux-x86_64.tar.zst
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install host build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            curl \
+            file \
+            gawk \
+            gettext \
+            git \
+            libncurses-dev \
+            libssl-dev \
+            python3 \
+            rsync \
+            unzip \
+            zlib1g-dev \
+            zstd
+
+      - name: Download and extract ImmortalWrt SDK
+        run: |
+          curl -fSL "${{ matrix.sdk_url }}" -o sdk.tar.zst
+          mkdir -p sdk
+          tar --zstd -xf sdk.tar.zst --strip-components=1 -C sdk
+          rm -f sdk.tar.zst
+
+      - name: Update and install SDK feeds
+        working-directory: sdk
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Copy plugin source and fix permissions
+        run: |
+          rm -rf sdk/package/luci-app-f50-ctl
+          cp -r luci-app-f50-ctl sdk/package/luci-app-f50-ctl
+          chmod 755 \
+            sdk/package/luci-app-f50-ctl/root/etc/init.d/f50-watchdog \
+            sdk/package/luci-app-f50-ctl/root/etc/uci-defaults/99-luci-app-f50-ctl \
+            sdk/package/luci-app-f50-ctl/root/usr/libexec/f50-ctl \
+            sdk/package/luci-app-f50-ctl/root/usr/libexec/rpcd/luci.f50
+          chmod 600 sdk/package/luci-app-f50-ctl/root/etc/config/f50
+
+      - name: Build luci-app-f50-ctl
+        working-directory: sdk
+        run: |
+          echo "CONFIG_PACKAGE_luci-app-f50-ctl=m" > .config
+          make defconfig
+          make package/luci-app-f50-ctl/compile -j"$(nproc)" V=s
+
+      - name: Collect built packages
+        run: |
+          mkdir -p out
+          find sdk/bin/packages -type f -name "luci-app-f50-ctl*.${{ matrix.pkg_ext }}" -exec cp -v {} out/ \;
+          ls -la out/
+          test -n "$(find out -maxdepth 1 -type f -name "*.${{ matrix.pkg_ext }}")"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: luci-app-f50-ctl-${{ matrix.name }}
+          path: out/*.${{ matrix.pkg_ext }}
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download built artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: List release assets
+        run: ls -la release-assets/
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-assets/*
+          generate_release_notes: true
