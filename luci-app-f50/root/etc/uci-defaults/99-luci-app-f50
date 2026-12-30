@@ -1,0 +1,13 @@
+#!/bin/sh
+
+[ -f /etc/config/f50 ] && chmod 600 /etc/config/f50
+[ -f /usr/libexec/f50-ctl ] && chmod 755 /usr/libexec/f50-ctl
+[ -f /usr/libexec/rpcd/luci.f50 ] && chmod 755 /usr/libexec/rpcd/luci.f50
+[ -f /etc/init.d/f50-watchdog ] && {
+	chmod 755 /etc/init.d/f50-watchdog
+	/etc/init.d/f50-watchdog enable
+	/etc/init.d/f50-watchdog restart
+}
+
+rm -rf /tmp/luci-indexcache /tmp/luci-modulecache/
+exit 0

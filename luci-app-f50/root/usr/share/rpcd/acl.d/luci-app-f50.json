@@ -1,0 +1,25 @@
+{
+	"luci-app-f50": {
+		"description": "Grant access to ZTE F50 monitoring and watchdog controls",
+		"read": {
+			"ubus": {
+				"luci.f50": [
+					"status",
+					"logs",
+					"get_config"
+				]
+			}
+		},
+		"write": {
+			"ubus": {
+				"luci.f50": [
+					"test",
+					"reconnect",
+					"reboot",
+					"clear_logs",
+					"save_config"
+				]
+			}
+		}
+	}
+}

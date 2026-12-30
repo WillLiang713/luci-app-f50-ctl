@@ -44,3 +44,19 @@ python C:\Projects\zte-f50\f50_status.py --reboot --yes
 - `--dry-run` 仅用于预览将执行的步骤与 `goformId`，不会登录也不会发送任何 POST 请求。
 - `--reconnect` 结束后会在 `finally` 中安全调用 `LOGOUT`（除非传入 `--keep-login`）；`--reboot` 发出后若连接因设备重启立即超时/断开，会优雅提示已发送，且不再强制调用 `LOGOUT`。
 - 脚本不暴露关机接口（`SHUTDOWN_DEVICE`），避免无人值守设备误关机失联。
+
+## `luci-app-f50`（ImmortalWrt / OpenWrt LuCI 插件）
+
+目录位于 `luci-app-f50/`，菜单位置：**服务 → F50 监控**（4 个页签：`状态` / `自动` / `记录` / `设置`），后端使用 OpenWrt 内置 `ucode` + `curl`，**路由器端零 Python 依赖**。
+
+- **状态**：网络类型（`5G` / `5G SA` / `5G NSA` / `4G LTE` / `4G+ LTE-A`）、运营商、频段（如 `n78`）、信号、选网模式、网速、本次/本月在线时长、本月流量与剩余流量、联网状态、设备信息、自动重拨与下次重启；**基站与地址**（`RSRP` / `SINR` / `PCI` / 频点 / 小区 ID / `APN` / IPv4 / IPv6，通过 F50 B16 的 `network_information` 伪命令单次合并查询）；**在线设备**表；底部提供 `重拨` 与二次确认 `重启`。
+- **自动**：断网 / 掉回 4G 自动重拨（检查间隔、连续异常、重拨间隔、每日上限、其他端已登录或密码错误自动暂停）、定时重启（周期、时间、用网延后；仅在 `[设定时间, 设定时间 + 15 分钟)` 窗口内触发，防止首次启用或非计划时段重启服务时误触发）。
+- **记录**：自动重拨、定时重启、跳过原因与测试连接记录，支持清空。
+- **设置**：设备地址、管理密码（前端本地计算大写 SHA-256，不存明文、不回显，配置权限 `0600`）、连接等待、断开等待、页面刷新，以及带防连点加载态的 `测试连接`。
+
+### 部署依赖
+
+- OpenWrt / ImmortalWrt 23.05+（含 25.12，已实测 Argon v2.4.7 亮/暗色主题及桌面/手机端布局）。
+- 依赖：`luci-base`、`ucode`、`ucode-mod-fs`、`ucode-mod-digest`、`ucode-mod-math`、`curl`（无需安装 Python）。
+- 手动拷贝 `luci-app-f50/root/*` 到 `/`、`luci-app-f50/htdocs/*` 到 `/www/` 后执行 `/etc/uci-defaults/99-luci-app-f50` 即可启用；或在 OpenWrt Buildroot 中按 `luci-app-f50/Makefile` 编译 `.ipk` / `.apk`。
+- 守护进程 `/etc/init.d/f50-watchdog` 与 `rpcd` 接口共用 `/var/run/f50/f50.lock` 互斥锁，避免与网页端并发登录抢占 F50 会话。

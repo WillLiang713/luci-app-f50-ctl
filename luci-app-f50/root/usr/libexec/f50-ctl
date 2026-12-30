@@ -1,0 +1,1307 @@
+#!/usr/bin/ucode
+/* Zero-Python backend controller for luci-app-f50 (ZTE F50 B16 firmware).
+ * Phase 1 (read-only integration): get-config, save-config, status, test, logs, clear-logs.
+ * Requires only OpenWrt built-in ucode (+fs, +digest, +math) and curl.
+ *
+ * Auth scheme:
+ *   password_hash = SHA256_UPPER(password)
+ *   LOGIN         = SHA256_UPPER(password_hash + LD)
+ *   AD            = SHA256_UPPER(SHA256_UPPER(wa_inner_version + cr_version) + RD)
+ */
+
+import * as fs from "fs";
+import * as digest from "digest";
+import * as math from "math";
+
+const SNAPSHOT_FIELDS = [
+	"network_information",
+	"Lte_ca_status",
+	"network_type",
+	"network_provider",
+	"Operator",
+	"signalbar",
+	"rssi",
+	"Z5g_rsrp",
+	"Z5g_SINR",
+	"Z5g_snr",
+	"nr5g_action_band",
+	"wan_lte_ca",
+	"wan_active_band",
+	"lte_rsrp",
+	"lte_rsrq",
+	"net_select",
+	"wan_apn",
+	"ppp_status",
+	"wifi_onoff_state",
+	"wan_ipaddr",
+	"ipv6_wan_ipaddr",
+	"realtime_tx_bytes",
+	"realtime_rx_bytes",
+	"realtime_time",
+	"realtime_tx_thrpt",
+	"realtime_rx_thrpt",
+	"monthly_tx_bytes",
+	"monthly_rx_bytes",
+	"monthly_time",
+	"date_month",
+	"data_volume_limit_switch",
+	"data_volume_limit_size",
+	"data_volume_limit_unit",
+	"data_volume_alert_percent",
+	"station_list",
+	"lan_station_list"
+];
+
+const HASH_RE = /^[0-9A-F]{64}$/;
+const HOST_RE = /^https?:\/\/[][A-Za-z0-9._:-]+$/;
+const TIME_RE = /^([01][0-9]|2[0-3]):([0-5][0-9])$/;
+const BUSY_THRESHOLD_BPS = 2 * 1024 * 1024;
+const MAX_LOG_LINES = 200;
+
+const VALID_CYCLES = {
+	daily: true,
+	"3days": true,
+	mon: true,
+	sun: true
+};
+
+const CARRIER_MAP = {
+	"China Unicom": "中国联通",
+	"China Mobile": "中国移动",
+	"China Telecom": "中国电信",
+	"China Broadnet": "中国广电"
+};
+
+const NET_SELECT_LABELS = {
+	WL_AND_5G: "5G/4G/3G 自动",
+	LTE_AND_5G: "5G NSA",
+	Only_5G: "仅 5G",
+	WCDMA_AND_LTE: "4G/3G",
+	Only_LTE: "仅 4G",
+	Only_WCDMA: "仅 3G"
+};
+
+function default_config() {
+	return {
+		main: {
+			host: "http://192.168.0.1",
+			password_hash: "",
+			timeout: 8,
+			reconnect_delay: 5,
+			refresh_interval: 0
+		},
+		watchdog: {
+			enabled: true,
+			reconnect_on_down: true,
+			reconnect_on_4g: true,
+			interval: 60,
+			fail_threshold: 3,
+			cooldown_minutes: 10,
+			daily_max: 5,
+			reboot_enabled: true,
+			reboot_cycle: "daily",
+			reboot_time: "04:00",
+			reboot_skip_busy: true
+		}
+	};
+}
+
+function out_json(obj) {
+	print(sprintf("%J\n", obj));
+}
+
+function sha256_upper(text) {
+	return uc(digest.sha256("" + text));
+}
+
+function shq(s) {
+	return "'" + replace("" + s, /'/g, "'\\''") + "'";
+}
+
+function is_empty_val(v) {
+	return v == null || trim("" + v) == "";
+}
+
+function first_non_empty(...vals) {
+	for (let i = 0; i < length(vals); i++) {
+		if (!is_empty_val(vals[i]))
+			return "" + vals[i];
+	}
+	return "";
+}
+
+function safe_float(value, def) {
+	if (def == null) def = 0.0;
+	if (value == null) return def;
+	let s = trim("" + value);
+	if (s == "" || !match(s, /^[+-]?[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?$/))
+		return def;
+	let n = +s;
+	return math.isnan(n) ? def : n;
+}
+
+function safe_int(value, def) {
+	if (def == null) def = 0;
+	if (value == null) return def;
+	let s = trim("" + value);
+	if (s == "" || !match(s, /^[+-]?[0-9]+(\.[0-9]+)?$/))
+		return def;
+	let n = int(+s);
+	return math.isnan(n) ? def : n;
+}
+
+function clamp_int(value, low, high, def) {
+	let n = safe_int(value, def);
+	if (n < low) return low;
+	if (n > high) return high;
+	return n;
+}
+
+function parse_bool(value, def) {
+	if (type(value) == "bool")
+		return value;
+	let s = lc(trim("" + (value ?? "")));
+	if (s == "1" || s == "true" || s == "yes" || s == "on")
+		return true;
+	if (s == "0" || s == "false" || s == "no" || s == "off")
+		return false;
+	return !!def;
+}
+
+function rstrip_slashes(s) {
+	return replace(trim("" + (s ?? "")), /\/+$/, "");
+}
+
+function now_str(with_date) {
+	let t = localtime();
+	if (with_date)
+		return sprintf("%04d-%02d-%02d %02d:%02d:%02d", t.year, t.mon, t.mday, t.hour, t.min, t.sec);
+	return sprintf("%02d:%02d:%02d", t.hour, t.min, t.sec);
+}
+
+function today_str() {
+	let t = localtime();
+	return sprintf("%04d-%02d-%02d", t.year, t.mon, t.mday);
+}
+
+function round1(x) {
+	let v = math.abs(x) * 10.0;
+	let r = int(v + 0.5) / 10.0;
+	return x < 0 ? -r : r;
+}
+
+function mkdir_p(dir) {
+	if (!dir || dir == "/") return;
+	let parts = split(dir, "/");
+	let cur = substr(dir, 0, 1) == "/" ? "" : ".";
+	for (let i = 0; i < length(parts); i++) {
+		let p = parts[i];
+		if (p == "") continue;
+		cur = cur == "" ? ("/" + p) : (cur + "/" + p);
+		let st = fs.stat(cur);
+		if (!st)
+			fs.mkdir(cur, 0700);
+	}
+}
+
+math.srand(time() ^ (length(ARGV) * 131));
+
+function unique_tmp_path(dir, prefix) {
+	return sprintf("%s/%s_%d_%d", dir, prefix, time(), math.rand());
+}
+
+function atomic_write(path, content, mode) {
+	let dir = fs.dirname(path) || ".";
+	mkdir_p(dir);
+	let tmp = unique_tmp_path(dir, ".f50");
+	let fh = fs.open(tmp, "wx", mode ?? 0600);
+	if (!fh) {
+		tmp = unique_tmp_path(dir, ".f50r");
+		fh = fs.open(tmp, "wx", mode ?? 0600);
+	}
+	if (!fh)
+		return false;
+	fh.write(content);
+	fh.close();
+	if (mode != null)
+		fs.chmod(tmp, mode);
+	if (!fs.rename(tmp, path)) {
+		fs.unlink(tmp);
+		return false;
+	}
+	if (mode != null)
+		fs.chmod(path, mode);
+	return true;
+}
+
+function parse_limit_bytes(size_raw, unit) {
+	let raw = trim("" + (size_raw ?? ""));
+	if (raw == "")
+		return null;
+	if (unit != null && unit != "" && unit != "data")
+		return null;
+	let idx = index(raw, "_");
+	if (idx >= 0) {
+		let num_s = substr(raw, 0, idx);
+		let mult_s = substr(raw, idx + 1);
+		let a = safe_float(num_s, null);
+		let b = safe_float(mult_s, null);
+		if (a == null || b == null)
+			return null;
+		return a * b * 1024.0 * 1024.0;
+	}
+	let v = safe_float(raw, null);
+	return v == null ? null : v * 1024.0 * 1024.0;
+}
+
+function normalize_network_type(raw) {
+	let val = trim("" + (raw ?? ""));
+	if (val == "5G" || val == "20" || val == "NR" || val == "5G_SA" || val == "5G_NSA")
+		return "5G";
+	if (val == "13" || val == "LTE")
+		return "LTE";
+	if (val == "19" || val == "LTE_CA" || val == "LTE+")
+		return "LTE_CA";
+	return val;
+}
+
+function format_nr_band(sig) {
+	let raw = trim(first_non_empty(sig.Nr_bands, sig.nr5g_action_band));
+	if (raw == "")
+		return "";
+	return substr(lc(raw), 0, 1) == "n" ? raw : ("n" + raw);
+}
+
+function format_network_type(sig) {
+	let net_type = normalize_network_type(sig.network_type);
+	if (net_type == "")
+		return "";
+	if (net_type == "5G") {
+		let net_sel = trim("" + (sig.net_select ?? ""));
+		if (net_sel == "Only_5G") return "5G SA";
+		if (net_sel == "LTE_AND_5G") return "5G NSA";
+		return "5G";
+	}
+	if (net_type == "LTE" || net_type == "LTE_CA") {
+		let ca = lc(trim(first_non_empty(sig.wan_lte_ca, sig.Lte_ca_status)));
+		if (net_type == "LTE_CA" || (ca != "" && ca != "0" && ca != "off" && ca != "false" && ca != "ca_deactivated"))
+			return "4G+ LTE-A";
+		return "4G LTE";
+	}
+	return net_type;
+}
+
+function normalize_carrier(sig) {
+	let raw = trim(first_non_empty(sig.network_provider, sig.Operator));
+	if (raw == "") return "-";
+	return CARRIER_MAP[raw] ?? raw;
+}
+
+function parse_uci(text) {
+	let result = {};
+	let current = null;
+	let lines = split(text, "\n");
+	for (let i = 0; i < length(lines); i++) {
+		let line = trim(lines[i]);
+		if (line == "" || substr(line, 0, 1) == "#")
+			continue;
+		let m_sec = match(line, /^config[ \t]+[^ \t]+[ \t]+['"]?([A-Za-z0-9_]+)['"]?$/);
+		if (m_sec) {
+			current = m_sec[1];
+			if (!result[current])
+				result[current] = {};
+			continue;
+		}
+		let m_opt = match(line, /^option[ \t]+([A-Za-z0-9_]+)[ \t]+(.*)$/);
+		if (m_opt && current != null) {
+			let key = m_opt[1];
+			let val = trim(m_opt[2]);
+			let vlen = length(val);
+			if (vlen >= 2) {
+				let c0 = substr(val, 0, 1);
+				let c1 = substr(val, vlen - 1, 1);
+				if ((c0 == "'" || c0 == '"') && c0 == c1) {
+					val = substr(val, 1, vlen - 2);
+					val = replace(val, /'\\''/g, "'");
+				}
+			}
+			result[current][key] = val;
+		}
+	}
+	return result;
+}
+
+function uci_quote(val) {
+	return "'" + replace("" + val, /'/g, "'\\''") + "'";
+}
+
+function load_config(path) {
+	let cfg = default_config();
+	let content = fs.readfile(path);
+	if (content == null)
+		return cfg;
+	let parsed = parse_uci(content);
+	let m = parsed.main;
+	if (m) {
+		if (m.host != null) {
+			let h = rstrip_slashes(m.host);
+			if (match(h, HOST_RE))
+				cfg.main.host = h;
+		}
+		if (m.password_hash != null) {
+			let ph = uc(trim("" + m.password_hash));
+			if (match(ph, HASH_RE))
+				cfg.main.password_hash = ph;
+		}
+		if (m.timeout != null)
+			cfg.main.timeout = clamp_int(m.timeout, 3, 30, 8);
+		if (m.reconnect_delay != null)
+			cfg.main.reconnect_delay = clamp_int(m.reconnect_delay, 1, 30, 5);
+		if (m.refresh_interval != null) {
+			let ri = safe_int(m.refresh_interval, 0);
+			cfg.main.refresh_interval = (ri == 0 || ri == 5 || ri == 10 || ri == 30) ? ri : 0;
+		}
+	}
+	let w = parsed.watchdog;
+	if (w) {
+		if (w.enabled != null) cfg.watchdog.enabled = parse_bool(w.enabled, true);
+		if (w.reconnect_on_down != null) cfg.watchdog.reconnect_on_down = parse_bool(w.reconnect_on_down, true);
+		if (w.reconnect_on_4g != null) cfg.watchdog.reconnect_on_4g = parse_bool(w.reconnect_on_4g, true);
+		if (w.interval != null) cfg.watchdog.interval = clamp_int(w.interval, 30, 600, 60);
+		if (w.fail_threshold != null) cfg.watchdog.fail_threshold = clamp_int(w.fail_threshold, 1, 10, 3);
+		if (w.cooldown_minutes != null) cfg.watchdog.cooldown_minutes = clamp_int(w.cooldown_minutes, 1, 120, 10);
+		if (w.daily_max != null) cfg.watchdog.daily_max = clamp_int(w.daily_max, 1, 30, 5);
+		if (w.reboot_enabled != null) cfg.watchdog.reboot_enabled = parse_bool(w.reboot_enabled, true);
+		if (w.reboot_cycle != null && VALID_CYCLES[w.reboot_cycle]) cfg.watchdog.reboot_cycle = w.reboot_cycle;
+		if (w.reboot_time != null) {
+			let rt = trim("" + w.reboot_time);
+			if (match(rt, TIME_RE))
+				cfg.watchdog.reboot_time = rt;
+		}
+		if (w.reboot_skip_busy != null) cfg.watchdog.reboot_skip_busy = parse_bool(w.reboot_skip_busy, true);
+	}
+	return cfg;
+}
+
+function save_config_file(cfg, path) {
+	let m = cfg.main;
+	let w = cfg.watchdog;
+	let lines = [
+		"config f50 'main'",
+		"    option host " + uci_quote(m.host),
+		"    option password_hash " + uci_quote(m.password_hash),
+		"    option timeout " + uci_quote(m.timeout),
+		"    option reconnect_delay " + uci_quote(m.reconnect_delay),
+		"    option refresh_interval " + uci_quote(m.refresh_interval),
+		"",
+		"config watchdog 'watchdog'",
+		"    option enabled " + (w.enabled ? "'1'" : "'0'"),
+		"    option reconnect_on_down " + (w.reconnect_on_down ? "'1'" : "'0'"),
+		"    option reconnect_on_4g " + (w.reconnect_on_4g ? "'1'" : "'0'"),
+		"    option interval " + uci_quote(w.interval),
+		"    option fail_threshold " + uci_quote(w.fail_threshold),
+		"    option cooldown_minutes " + uci_quote(w.cooldown_minutes),
+		"    option daily_max " + uci_quote(w.daily_max),
+		"    option reboot_enabled " + (w.reboot_enabled ? "'1'" : "'0'"),
+		"    option reboot_cycle " + uci_quote(w.reboot_cycle),
+		"    option reboot_time " + uci_quote(w.reboot_time),
+		"    option reboot_skip_busy " + (w.reboot_skip_busy ? "'1'" : "'0'"),
+		""
+	];
+	return atomic_write(path, join("\n", lines), 0600);
+}
+
+function public_config(cfg) {
+	return {
+		main: {
+			host: cfg.main.host,
+			has_password: length(cfg.main.password_hash) > 0,
+			timeout: cfg.main.timeout,
+			reconnect_delay: cfg.main.reconnect_delay,
+			refresh_interval: cfg.main.refresh_interval
+		},
+		watchdog: {
+			enabled: cfg.watchdog.enabled,
+			reconnect_on_down: cfg.watchdog.reconnect_on_down,
+			reconnect_on_4g: cfg.watchdog.reconnect_on_4g,
+			interval: cfg.watchdog.interval,
+			fail_threshold: cfg.watchdog.fail_threshold,
+			cooldown_minutes: cfg.watchdog.cooldown_minutes,
+			daily_max: cfg.watchdog.daily_max,
+			reboot_enabled: cfg.watchdog.reboot_enabled,
+			reboot_cycle: cfg.watchdog.reboot_cycle,
+			reboot_time: cfg.watchdog.reboot_time,
+			reboot_skip_busy: cfg.watchdog.reboot_skip_busy
+		}
+	};
+}
+
+function sleep_sec(sec) {
+	let n = clamp_int(sec, 1, 600, 1);
+	system(["sleep", "" + n]);
+}
+
+function days_from_civil(y, m, d) {
+	/* Howard Hinnant's exact civil-to-days algorithm (handles leap years & year boundaries) */
+	if (m <= 2) { y -= 1; m += 9; } else { m -= 3; }
+	let era = int((y >= 0 ? y : y - 399) / 400);
+	let yoe = y - era * 400;
+	let doy = int((153 * m + 2) / 5) + d - 1;
+	let doe = yoe * 365 + int(yoe / 4) - int(yoe / 100) + doy;
+	return era * 146097 + doe - 719468;
+}
+
+function date_diff_days(ymd_a, ymd_b) {
+	let ma = match("" + ymd_a, /^([0-9]{4})-([0-9]{2})-([0-9]{2})$/);
+	let mb = match("" + ymd_b, /^([0-9]{4})-([0-9]{2})-([0-9]{2})$/);
+	if (!ma || !mb) return 9999;
+	return days_from_civil(safe_int(mb[1], 0), safe_int(mb[2], 1), safe_int(mb[3], 1))
+	     - days_from_civil(safe_int(ma[1], 0), safe_int(ma[2], 1), safe_int(ma[3], 1));
+}
+
+function is_reboot_due(cfg_wd, state, now_t) {
+	if (!cfg_wd.reboot_enabled)
+		return false;
+	let today = sprintf("%04d-%02d-%02d", now_t.year, now_t.mon, now_t.mday);
+	let last_date = "" + (state.last_reboot_date ?? "");
+	if (last_date == today)
+		return false;
+
+	let m = match("" + (cfg_wd.reboot_time ?? "04:00"), TIME_RE);
+	if (!m)
+		return false;
+	let target_min = safe_int(m[1], 4) * 60 + safe_int(m[2], 0);
+	let now_min = now_t.hour * 60 + now_t.min;
+	/* Only fire within a 15-minute window [target, target+15m) so enabling/starting after 04:00 never triggers immediately */
+	if (now_min < target_min || now_min >= target_min + 15)
+		return false;
+
+	let cycle = cfg_wd.reboot_cycle ?? "daily";
+	if (cycle == "daily") return true;
+	if (cycle == "mon") return now_t.wday == 1;
+	if (cycle == "sun") return now_t.wday == 0;
+	if (cycle == "3days") {
+		if (last_date == "") return true;
+		return date_diff_days(last_date, today) >= 3;
+	}
+	return false;
+}
+
+function save_state(state, state_dir) {
+	return atomic_write(state_dir + "/state.json", sprintf("%J\n", state), 0600);
+}
+
+function load_state(state_dir) {
+	let today = today_str();
+	let base = {
+		date: today,
+		fail_count: 0,
+		used_today: 0,
+		last_reconnect_ts: 0,
+		last_reboot_date: "",
+		last_check_ts: 0,
+		last_skip_reason: ""
+	};
+	let raw = fs.readfile(state_dir + "/state.json");
+	if (raw != null && trim(raw) != "") {
+		try {
+			let obj = json(raw);
+			if (type(obj) == "object") {
+				for (let k in obj)
+					base[k] = obj[k];
+			}
+		} catch (e) {}
+	}
+	if (base.date != today) {
+		base.date = today;
+		base.used_today = 0;
+		base.fail_count = 0;
+	}
+	return base;
+}
+
+function read_logs(log_path, limit) {
+	let raw = fs.readfile(log_path);
+	if (raw == null || raw == "")
+		return [];
+	let lines = split(raw, "\n");
+	let out = [];
+	for (let i = 0; i < length(lines); i++) {
+		let line = trim(lines[i]);
+		if (line == "")
+			continue;
+		try {
+			let item = json(line);
+			if (type(item) == "object" && item.msg != null)
+				push(out, { ts: "" + (item.ts ?? ""), msg: "" + item.msg });
+			else
+				push(out, { ts: "", msg: line });
+		} catch (e) {
+			push(out, { ts: "", msg: line });
+		}
+		if (length(out) >= limit)
+			break;
+	}
+	return out;
+}
+
+function append_log(message, log_path) {
+	let entry = sprintf("%J", { ts: now_str(true), msg: "" + message });
+	let lines = [entry];
+	let raw = fs.readfile(log_path);
+	if (raw != null && raw != "") {
+		let old = split(raw, "\n");
+		for (let i = 0; i < length(old); i++) {
+			let l = trim(old[i]);
+			if (l != "")
+				push(lines, l);
+			if (length(lines) >= MAX_LOG_LINES)
+				break;
+		}
+	}
+	atomic_write(log_path, join("\n", lines) + "\n", 0600);
+}
+
+function clear_logs(log_path) {
+	atomic_write(log_path, "", 0600);
+}
+
+function make_error(code, message) {
+	return { __f50_err: true, code: code, message: message };
+}
+
+function is_error(obj) {
+	return type(obj) == "object" && obj != null && obj.__f50_err === true;
+}
+
+function urlencode(s) {
+	s = "" + s;
+	let out = "";
+	for (let i = 0; i < length(s); i++) {
+		let c = ord(s, i);
+		if ((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) ||
+		    c == 45 || c == 46 || c == 95 || c == 126) {
+			out += substr(s, i, 1);
+		} else {
+			out += sprintf("%%%02X", c);
+		}
+	}
+	return out;
+}
+
+function create_client(base_url, timeout_sec, state_dir) {
+	mkdir_p(state_dir);
+	let ck = unique_tmp_path(state_dir, ".ck");
+	let errf = unique_tmp_path(state_dir, ".cerr");
+	let fh = fs.open(ck, "wx", 0600);
+	if (fh) fh.close();
+	return {
+		base_url: rstrip_slashes(base_url),
+		referer: rstrip_slashes(base_url) + "/index.html",
+		timeout: clamp_int(timeout_sec, 3, 30, 8),
+		cookie_file: ck,
+		err_file: errf,
+		rd0: "",
+		rd1: "",
+		logged_in: false
+	};
+}
+
+function cleanup_client(c) {
+	if (c.cookie_file) fs.unlink(c.cookie_file);
+	if (c.err_file) fs.unlink(c.err_file);
+}
+
+function curl_request(c, url, post_body) {
+	let args = [
+		"curl", "-sS",
+		"--connect-timeout", "" + c.timeout,
+		"--max-time", "" + c.timeout,
+		"-b", c.cookie_file,
+		"-c", c.cookie_file,
+		"-H", "Referer: " + c.referer,
+		"-w", "\\n%{http_code}"
+	];
+	if (post_body != null) {
+		push(args, "-X", "POST",
+			"-H", "Content-Type: application/x-www-form-urlencoded; charset=UTF-8",
+			"--data", post_body);
+	}
+	push(args, url);
+
+	let cmd_parts = [];
+	for (let i = 0; i < length(args); i++)
+		push(cmd_parts, shq(args[i]));
+	let cmd = join(" ", cmd_parts) + " 2>" + shq(c.err_file);
+
+	let pipe = fs.popen(cmd, "r");
+	if (!pipe)
+		return make_error("unreachable", "连接不上设备：无法启动 curl");
+	let raw = pipe.read("all") ?? "";
+	let rc = pipe.close();
+	let stderr_msg = trim(fs.readfile(c.err_file) ?? "");
+	fs.unlink(c.err_file);
+
+	if (rc != 0)
+		return make_error("unreachable", "连接不上设备：" + (stderr_msg != "" ? stderr_msg : ("curl exit " + rc)));
+
+	let nl = rindex(raw, "\n");
+	let body = nl >= 0 ? substr(raw, 0, nl) : raw;
+	let http_code = nl >= 0 ? trim(substr(raw, nl + 1)) : "";
+	if (http_code != "" && safe_int(http_code, 200) >= 400)
+		return make_error("unreachable", "连接不上设备（HTTP " + http_code + "）");
+
+	if (trim(body) == "")
+		return {};
+
+	try {
+		let parsed = json(body);
+		return type(parsed) == "object" ? parsed : {};
+	} catch (e) {
+		return make_error("unreachable", "设备返回格式异常：" + (e.message ?? "invalid json"));
+	}
+}
+
+function get_cmd(c, cmd) {
+	let qs = "isTest=false";
+	if (type(cmd) == "array")
+		qs += "&cmd=" + urlencode(join(",", cmd)) + "&multi_data=1";
+	else
+		qs += "&cmd=" + urlencode(cmd);
+	return curl_request(c, c.base_url + "/goform/goform_get_cmd_process?" + qs, null);
+}
+
+function compute_ad(c) {
+	if (c.rd0 == "" && c.rd1 == "") {
+		let info = get_cmd(c, ["cr_version", "wa_inner_version"]);
+		if (is_error(info)) return info;
+		c.rd0 = "" + (info.wa_inner_version ?? "");
+		c.rd1 = "" + (info.cr_version ?? "");
+	}
+	let rd_resp = get_cmd(c, "RD");
+	if (is_error(rd_resp)) return rd_resp;
+	let rd = "" + (rd_resp.RD ?? "");
+	return sha256_upper(sha256_upper(c.rd0 + c.rd1) + rd);
+}
+
+function post_cmd(c, fields, with_ad) {
+	let parts = ["isTest=false"];
+	for (let k in fields)
+		push(parts, urlencode(k) + "=" + urlencode(fields[k]));
+	if (with_ad) {
+		let ad = compute_ad(c);
+		if (is_error(ad)) return ad;
+		push(parts, "AD=" + urlencode(ad));
+	}
+	return curl_request(c, c.base_url + "/goform/goform_set_cmd_process", join("&", parts));
+}
+
+function precheck(c) {
+	let info = get_cmd(c, [
+		"Language",
+		"cr_version",
+		"wa_inner_version",
+		"loginfo",
+		"psw_fail_num_str",
+		"login_lock_time"
+	]);
+	if (is_error(info)) return info;
+	c.rd0 = "" + (info.wa_inner_version ?? "");
+	c.rd1 = "" + (info.cr_version ?? "");
+	c.logged_in = (info.loginfo == "ok");
+	return info;
+}
+
+function login_with_hash(c, password_hash) {
+	let info = precheck(c);
+	if (is_error(info)) return info;
+	if (info.loginfo == "ok") {
+		c.logged_in = true;
+		return { ok: true };
+	}
+	if (!match(password_hash, HASH_RE))
+		return make_error("no_password", "请先到设置里填写管理密码。");
+
+	let remain = safe_int(info.psw_fail_num_str, 5);
+	let lock_sec = safe_int(info.login_lock_time, 0);
+	if (lock_sec > 0 || remain <= 0)
+		return make_error("locked", sprintf("密码错误已暂停，约 %d 秒后再试。", lock_sec));
+
+	let ld_resp = get_cmd(c, "LD");
+	if (is_error(ld_resp)) return ld_resp;
+	let ld = "" + (ld_resp.LD ?? "");
+	if (ld == "")
+		return make_error("unreachable", "未获取到登录验证信息。");
+
+	let encoded = sha256_upper(password_hash + ld);
+	let resp = post_cmd(c, { goformId: "LOGIN", password: encoded }, false);
+	if (is_error(resp)) return resp;
+	let result = "" + (resp.result ?? "");
+
+	if (result == "0" || result == "4") {
+		c.logged_in = true;
+		return { ok: true };
+	}
+	if (result == "5" || result == "2")
+		return make_error("lcd_logged_in", "其他端已登录设备，请先退出。");
+	if (result == "3")
+		return make_error("locked", "密码错误，请到设置里检查管理密码。");
+	return make_error("login_failed", sprintf("登录失败（代码 '%s'）。", result));
+}
+
+function logout_client(c) {
+	if (!c.logged_in)
+		return true;
+	let resp = post_cmd(c, { goformId: "LOGOUT" }, true);
+	if (is_error(resp))
+		return false;
+	if (resp.result == "success") {
+		c.logged_in = false;
+		return true;
+	}
+	return false;
+}
+
+function run_reconnect(c, delay_sec) {
+	let dresp = post_cmd(c, { goformId: "DISCONNECT_NETWORK" }, true);
+	if (is_error(dresp)) return dresp;
+	let delay = clamp_int(delay_sec, 0, 30, 5);
+	if (delay > 0)
+		sleep_sec(delay);
+	let cresp = post_cmd(c, { goformId: "CONNECT_NETWORK" }, true);
+	if (is_error(cresp)) return cresp;
+	return { ok: true, action: "reconnect", result: "" + (cresp.result ?? "") };
+}
+
+function reboot_device(c) {
+	let ad = compute_ad(c);
+	if (is_error(ad))
+		return make_error("unreachable", "连接不上设备，尚未发送重启。");
+	let body = "isTest=false&goformId=REBOOT_DEVICE&AD=" + urlencode(ad);
+	let resp = curl_request(c, c.base_url + "/goform/goform_set_cmd_process", body);
+	if (is_error(resp)) {
+		/* F50 often drops TCP connection immediately on reboot after accepting POST */
+		if (index(resp.message, "HTTP ") >= 0)
+			return make_error("reboot_failed", "重启请求失败：" + resp.message);
+		return { sent: true, disconnected: true };
+	}
+	return { sent: true, disconnected: false, response: resp };
+}
+
+function fetch_snapshot(c) {
+	let data = get_cmd(c, SNAPSHOT_FIELDS);
+	if (is_error(data)) return data;
+	let sig = data;
+	let trf = data;
+
+	let wifi_devs = type(data.station_list) == "array" ? data.station_list : [];
+	let lan_devs = type(data.lan_station_list) == "array" ? data.lan_station_list : [];
+
+	let monthly_rx = safe_float(trf.monthly_rx_bytes, 0.0);
+	let monthly_tx = safe_float(trf.monthly_tx_bytes, 0.0);
+	let monthly_used = monthly_rx + monthly_tx;
+	let limit_switch = "" + (trf.data_volume_limit_switch ?? "1");
+	let limit_bytes = limit_switch == "1"
+		? parse_limit_bytes(trf.data_volume_limit_size, trf.data_volume_limit_unit)
+		: null;
+	let remain_bytes = limit_bytes != null
+		? (limit_bytes > monthly_used ? limit_bytes - monthly_used : 0.0)
+		: null;
+	let pct = (limit_bytes != null && limit_bytes > 0)
+		? (monthly_used / limit_bytes * 100.0)
+		: 0.0;
+	if (pct > 100.0) pct = 100.0;
+
+	let ppp = "" + (sig.ppp_status ?? "");
+	let connected = (ppp == "ipv4_connected" || ppp == "ipv6_connected" || ppp == "ipv4_ipv6_connected");
+	let rx_bps = safe_float(trf.realtime_rx_thrpt, 0.0) * 8.0;
+	let tx_bps = safe_float(trf.realtime_tx_thrpt, 0.0) * 8.0;
+
+	let devices = [];
+	for (let i = 0; i < length(lan_devs); i++) {
+		let d = lan_devs[i];
+		push(devices, {
+			via: "USB",
+			name: first_non_empty(d.hostname) || "未知设备",
+			ip: first_non_empty(d.ip_addr) || "-",
+			mac: first_non_empty(d.mac_addr) || "-"
+		});
+	}
+	for (let i = 0; i < length(wifi_devs); i++) {
+		let d = wifi_devs[i];
+		push(devices, {
+			via: "Wi-Fi",
+			name: first_non_empty(d.hostname) || "未知设备",
+			ip: first_non_empty(d.ip_addr) || "-",
+			mac: first_non_empty(d.mac_addr) || "-"
+		});
+	}
+
+	let net_sel_raw = trim("" + (sig.net_select ?? ""));
+	let sig_raw = first_non_empty(sig.signalbar, sig.rssi);
+
+	return {
+		timestamp: now_str(false),
+		connected: connected,
+		network_type: normalize_network_type(sig.network_type),
+		network_label: format_network_type(sig),
+		net_select: net_sel_raw,
+		net_select_label: NET_SELECT_LABELS[net_sel_raw] ?? net_sel_raw,
+		apn: "" + (sig.wan_apn ?? ""),
+		wan_ip: "" + (sig.wan_ipaddr ?? ""),
+		ipv6_ip: "" + (sig.ipv6_wan_ipaddr ?? ""),
+		carrier: normalize_carrier(sig),
+		signalbar: safe_int(sig_raw, 0),
+		rx_bps: rx_bps,
+		tx_bps: tx_bps,
+		realtime_time: safe_int(trf.realtime_time, 0),
+		monthly_time: safe_int(trf.monthly_time, 0),
+		monthly_used_bytes: monthly_used,
+		monthly_limit_bytes: limit_bytes,
+		monthly_remain_bytes: remain_bytes,
+		monthly_pct: round1(pct),
+		wifi_on: ("" + (sig.wifi_onoff_state ?? "1")) == "1",
+		nr: {
+			band: format_nr_band(sig),
+			rsrp: first_non_empty(sig.Nr_signal_strength, sig.nr_rsrp, sig.Z5g_rsrp),
+			sinr: first_non_empty(sig.Nr_snr, sig.Z5g_snr, sig.Z5g_SINR),
+			pci: first_non_empty(sig.Nr_pci, sig.nr5g_pci),
+			cell_id: first_non_empty(sig.Nr_cell_id, sig.nr5g_cell_id),
+			fcn: first_non_empty(sig.Nr_fcn, sig.nr5g_action_channel)
+		},
+		devices: devices,
+		version: {
+			inner: c.rd0,
+			cr: c.rd1
+		}
+	};
+}
+
+function cmd_status(cfg, state_dir, log_path) {
+	let state = load_state(state_dir);
+	let pub = public_config(cfg);
+	let pw_hash = cfg.main.password_hash;
+	if (!pw_hash) {
+		return {
+			ok: false,
+			error_code: "no_password",
+			error: "请先到设置里填写管理密码。",
+			config: pub,
+			watchdog_state: state,
+			logs: read_logs(log_path, 100)
+		};
+	}
+
+	let c = create_client(cfg.main.host, cfg.main.timeout, state_dir);
+	let res = null;
+	let l = login_with_hash(c, pw_hash);
+	if (is_error(l)) {
+		res = {
+			ok: false,
+			error_code: l.code,
+			error: l.message,
+			config: pub,
+			watchdog_state: state,
+			logs: read_logs(log_path, 100)
+		};
+	} else {
+		let snap = fetch_snapshot(c);
+		if (is_error(snap)) {
+			res = {
+				ok: false,
+				error_code: snap.code,
+				error: snap.message,
+				config: pub,
+				watchdog_state: state,
+				logs: read_logs(log_path, 100)
+			};
+		} else {
+			res = {
+				ok: true,
+				data: snap,
+				config: pub,
+				watchdog_state: state,
+				logs: read_logs(log_path, 100)
+			};
+		}
+	}
+	logout_client(c);
+	cleanup_client(c);
+	return res;
+}
+
+function cmd_test(cfg, state_dir, log_path) {
+	let c = create_client(cfg.main.host, cfg.main.timeout, state_dir);
+	let l = login_with_hash(c, cfg.main.password_hash);
+	let res;
+	if (is_error(l)) {
+		append_log("测试连接失败：" + l.message, log_path);
+		res = { ok: false, error_code: l.code, error: l.message };
+	} else {
+		append_log("测试连接正常", log_path);
+		res = { ok: true, message: "连接正常" };
+	}
+	logout_client(c);
+	cleanup_client(c);
+	return res;
+}
+
+function cmd_reconnect(cfg, state_dir, log_path) {
+	let delay = clamp_int(cfg.main.reconnect_delay, 1, 30, 5);
+	let c = create_client(cfg.main.host, cfg.main.timeout, state_dir);
+	let res;
+	let l = login_with_hash(c, cfg.main.password_hash);
+	if (is_error(l)) {
+		append_log("手动重拨失败：" + l.message, log_path);
+		res = { ok: false, error_code: l.code, error: l.message };
+	} else {
+		let r = run_reconnect(c, delay);
+		if (is_error(r)) {
+			append_log("手动重拨失败：" + r.message, log_path);
+			res = { ok: false, error_code: r.code, error: r.message };
+		} else {
+			append_log(sprintf("手动重拨完成（等待 %d 秒）", delay), log_path);
+			res = r;
+		}
+	}
+	logout_client(c);
+	cleanup_client(c);
+	return res;
+}
+
+function cmd_reboot(cfg, state_dir, log_path) {
+	let c = create_client(cfg.main.host, cfg.main.timeout, state_dir);
+	let skip_logout = false;
+	let res;
+	let l = login_with_hash(c, cfg.main.password_hash);
+	if (is_error(l)) {
+		append_log("重启失败：" + l.message, log_path);
+		res = { ok: false, error_code: l.code, error: l.message };
+	} else {
+		let r = reboot_device(c);
+		if (is_error(r)) {
+			append_log("重启失败：" + r.message, log_path);
+			res = { ok: false, error_code: r.code, error: r.message };
+		} else {
+			skip_logout = true;
+			append_log("已发送重启", log_path);
+			res = { ok: true, action: "reboot", sent: true, disconnected: !!r.disconnected };
+		}
+	}
+	if (!skip_logout)
+		logout_client(c);
+	cleanup_client(c);
+	return res;
+}
+
+function cmd_watchdog_tick(cfg, state_dir, log_path) {
+	let now_t = localtime();
+	let now_ts = time();
+	let today = sprintf("%04d-%02d-%02d", now_t.year, now_t.mon, now_t.mday);
+	let wd = cfg.watchdog;
+	let state = load_state(state_dir);
+	state.last_check_ts = now_ts;
+	state.last_skip_reason = "";
+
+	if (!wd.enabled && !wd.reboot_enabled) {
+		save_state(state, state_dir);
+		return { ok: true, action: "idle" };
+	}
+
+	let pw_hash = cfg.main.password_hash;
+	if (!pw_hash) {
+		state.last_skip_reason = "no_password";
+		save_state(state, state_dir);
+		return { ok: true, action: "skip", reason: "no_password" };
+	}
+
+	let c = create_client(cfg.main.host, cfg.main.timeout, state_dir);
+	let skip_logout = false;
+	let res = null;
+
+	let l = login_with_hash(c, pw_hash);
+	if (is_error(l)) {
+		if (l.code == "lcd_logged_in" || l.code == "locked" || l.code == "no_password") {
+			state.last_skip_reason = l.code;
+			save_state(state, state_dir);
+			let label = l.code == "lcd_logged_in" ? "其他端已登录" : "密码错误";
+			append_log("已跳过：" + label, log_path);
+			cleanup_client(c);
+			return { ok: true, action: "skip", reason: l.code };
+		}
+		if (l.code == "unreachable" && wd.enabled && wd.reconnect_on_down) {
+			state.fail_count = safe_int(state.fail_count, 0) + 1;
+			save_state(state, state_dir);
+			append_log(sprintf("连接不上（%d/%d）", state.fail_count, wd.fail_threshold), log_path);
+			cleanup_client(c);
+			return { ok: true, action: "down_unreachable", fail_count: state.fail_count };
+		}
+		append_log("自动检查失败：" + l.message, log_path);
+		cleanup_client(c);
+		return { ok: false, error_code: l.code, error: l.message };
+	}
+
+	let snap = fetch_snapshot(c);
+	if (is_error(snap)) {
+		append_log("自动检查失败：" + snap.message, log_path);
+		logout_client(c);
+		cleanup_client(c);
+		return { ok: false, error_code: snap.code, error: snap.message };
+	}
+
+	/* 1. Scheduled reboot check */
+	if (is_reboot_due(wd, state, now_t)) {
+		let total_bps = safe_float(snap.rx_bps, 0.0) + safe_float(snap.tx_bps, 0.0);
+		if (wd.reboot_skip_busy && total_bps > BUSY_THRESHOLD_BPS) {
+			state.last_skip_reason = "busy";
+			save_state(state, state_dir);
+			append_log("定时重启延后：正在用网", log_path);
+			logout_client(c);
+			cleanup_client(c);
+			return { ok: true, action: "reboot_deferred_busy" };
+		}
+		state.last_reboot_date = today;
+		state.fail_count = 0;
+		save_state(state, state_dir);
+		let rr = reboot_device(c);
+		if (is_error(rr)) {
+			append_log("定时重启失败：" + rr.message, log_path);
+			logout_client(c);
+			cleanup_client(c);
+			return { ok: false, error_code: rr.code, error: rr.message };
+		}
+		skip_logout = true;
+		append_log("定时重启已执行", log_path);
+		cleanup_client(c);
+		return { ok: true, action: "reboot" };
+	}
+
+	/* 2. Auto-reconnect check */
+	if (!wd.enabled) {
+		save_state(state, state_dir);
+		logout_client(c);
+		cleanup_client(c);
+		return { ok: true, action: "ok" };
+	}
+
+	let is_down = !snap.connected;
+	let is_4g = snap.connected && snap.network_type != "" && snap.network_type != "5G";
+	let trigger_reason = "";
+	if (is_down && wd.reconnect_on_down)
+		trigger_reason = "断网";
+	else if (is_4g && wd.reconnect_on_4g)
+		trigger_reason = "掉回 " + (snap.network_label || "4G");
+
+	if (trigger_reason == "") {
+		state.fail_count = 0;
+		save_state(state, state_dir);
+		logout_client(c);
+		cleanup_client(c);
+		return { ok: true, action: "ok", network_label: snap.network_label };
+	}
+
+	if (safe_int(state.used_today, 0) >= wd.daily_max) {
+		state.last_skip_reason = "daily_max";
+		save_state(state, state_dir);
+		append_log(sprintf("已跳过：今天已达上限 %d/%d", state.used_today, wd.daily_max), log_path);
+		logout_client(c);
+		cleanup_client(c);
+		return { ok: true, action: "skip", reason: "daily_max" };
+	}
+
+	let cooldown_sec = wd.cooldown_minutes * 60;
+	let last_rec = safe_float(state.last_reconnect_ts, 0.0);
+	if (last_rec > 0 && (now_ts - last_rec) < cooldown_sec) {
+		state.last_skip_reason = "cooldown";
+		save_state(state, state_dir);
+		logout_client(c);
+		cleanup_client(c);
+		return { ok: true, action: "skip", reason: "cooldown" };
+	}
+
+	state.fail_count = safe_int(state.fail_count, 0) + 1;
+	if (state.fail_count < wd.fail_threshold) {
+		save_state(state, state_dir);
+		append_log(sprintf("检测到%s（%d/%d）", trigger_reason, state.fail_count, wd.fail_threshold), log_path);
+		logout_client(c);
+		cleanup_client(c);
+		return { ok: true, action: "counting", fail_count: state.fail_count };
+	}
+
+	state.fail_count = 0;
+	state.used_today = safe_int(state.used_today, 0) + 1;
+	state.last_reconnect_ts = now_ts;
+	save_state(state, state_dir);
+
+	let delay = clamp_int(cfg.main.reconnect_delay, 1, 30, 5);
+	let rr = run_reconnect(c, delay);
+	if (is_error(rr)) {
+		append_log("自动重拨失败：" + rr.message, log_path);
+		res = { ok: false, error_code: rr.code, error: rr.message };
+	} else {
+		append_log(sprintf("连续异常（%s），已自动重拨（今天 %d/%d）", trigger_reason, state.used_today, wd.daily_max), log_path);
+		res = { ok: true, action: "reconnect", used_today: state.used_today };
+	}
+
+	if (!skip_logout)
+		logout_client(c);
+	cleanup_client(c);
+	return res;
+}
+
+function cmd_daemon(config_path, state_dir, log_path) {
+	let lock_path = state_dir + "/f50.lock";
+	let self_path = "/usr/libexec/f50-ctl";
+	while (true) {
+		mkdir_p(state_dir);
+		let c_now = load_config(config_path);
+		let interval = clamp_int(c_now.watchdog.interval, 30, 600, 60);
+		/* Run each tick locked in a fresh short-lived process: shares lock with rpcd and keeps RSS tiny */
+		system([
+			"flock", "-x", lock_path,
+			"/usr/bin/ucode", self_path,
+			"--config", config_path,
+			"--state-dir", state_dir,
+			"--log", log_path,
+			"watchdog-tick"
+		]);
+		sleep_sec(interval);
+	}
+}
+
+function cmd_save_config(payload, config_path, log_path) {
+	let cfg = load_config(config_path);
+	let has_main = type(payload.main) == "object" && payload.main != null;
+	let has_wd = type(payload.watchdog) == "object" && payload.watchdog != null;
+
+	if (has_main) {
+		let m_in = payload.main;
+		if (m_in.host != null) {
+			let host = rstrip_slashes(m_in.host);
+			if (!match(host, HOST_RE))
+				return { ok: false, error: "地址格式不对，例如 http://192.168.0.1" };
+			cfg.main.host = host;
+		}
+		if (m_in.password_hash != null && trim("" + m_in.password_hash) != "") {
+			let ph = uc(trim("" + m_in.password_hash));
+			if (!match(ph, HASH_RE))
+				return { ok: false, error: "密码加密格式无效。" };
+			cfg.main.password_hash = ph;
+		}
+		if (m_in.timeout != null)
+			cfg.main.timeout = clamp_int(m_in.timeout, 3, 30, 8);
+		if (m_in.reconnect_delay != null)
+			cfg.main.reconnect_delay = clamp_int(m_in.reconnect_delay, 1, 30, 5);
+		if (m_in.refresh_interval != null) {
+			let ri = safe_int(m_in.refresh_interval, 0);
+			cfg.main.refresh_interval = (ri == 0 || ri == 5 || ri == 10 || ri == 30) ? ri : 0;
+		}
+	}
+
+	if (has_wd) {
+		let w_in = payload.watchdog;
+		let bool_keys = ["enabled", "reconnect_on_down", "reconnect_on_4g", "reboot_enabled", "reboot_skip_busy"];
+		for (let i = 0; i < length(bool_keys); i++) {
+			let k = bool_keys[i];
+			if (w_in[k] != null)
+				cfg.watchdog[k] = parse_bool(w_in[k], cfg.watchdog[k]);
+		}
+		if (w_in.interval != null) cfg.watchdog.interval = clamp_int(w_in.interval, 30, 600, 60);
+		if (w_in.fail_threshold != null) cfg.watchdog.fail_threshold = clamp_int(w_in.fail_threshold, 1, 10, 3);
+		if (w_in.cooldown_minutes != null) cfg.watchdog.cooldown_minutes = clamp_int(w_in.cooldown_minutes, 1, 120, 10);
+		if (w_in.daily_max != null) cfg.watchdog.daily_max = clamp_int(w_in.daily_max, 1, 30, 5);
+		if (w_in.reboot_cycle != null && VALID_CYCLES[w_in.reboot_cycle])
+			cfg.watchdog.reboot_cycle = w_in.reboot_cycle;
+		if (w_in.reboot_time != null) {
+			let rt = trim("" + w_in.reboot_time);
+			if (!match(rt, TIME_RE))
+				return { ok: false, error: "时间格式不对，例如 04:00" };
+			cfg.watchdog.reboot_time = rt;
+		}
+	}
+
+	if (!save_config_file(cfg, config_path))
+		return { ok: false, error: "写入配置文件失败。" };
+
+	append_log((has_wd && !has_main) ? "保存自动设置" : "保存配置", log_path);
+	return { ok: true, config: public_config(cfg) };
+}
+
+/* --- CLI parsing --- */
+let config_path = getenv("F50_CONFIG_PATH") || "/etc/config/f50";
+let state_dir = getenv("F50_STATE_DIR") || "/var/run/f50";
+let log_path = getenv("F50_LOG_PATH") || "/var/log/f50.log";
+let cmd = "";
+
+for (let i = 0; i < length(ARGV); i++) {
+	let a = ARGV[i];
+	if (a == "--config" && i + 1 < length(ARGV)) {
+		config_path = ARGV[++i];
+	} else if (a == "--state-dir" && i + 1 < length(ARGV)) {
+		state_dir = ARGV[++i];
+	} else if (a == "--log" && i + 1 < length(ARGV)) {
+		log_path = ARGV[++i];
+	} else if (cmd == "") {
+		cmd = a;
+	}
+}
+
+let cfg = load_config(config_path);
+
+if (cmd == "get-config") {
+	out_json({ ok: true, config: public_config(cfg) });
+	exit(0);
+}
+if (cmd == "logs") {
+	out_json({ ok: true, logs: read_logs(log_path, MAX_LOG_LINES) });
+	exit(0);
+}
+if (cmd == "clear-logs") {
+	clear_logs(log_path);
+	out_json({ ok: true, logs: [] });
+	exit(0);
+}
+if (cmd == "save-config") {
+	let raw = trim(fs.stdin.read("all") ?? "");
+	let payload = {};
+	if (raw != "") {
+		try {
+			let parsed = json(raw);
+			if (type(parsed) == "object")
+				payload = parsed;
+		} catch (e) {
+			out_json({ ok: false, error: "请求参数格式无效。" });
+			exit(1);
+		}
+	}
+	let res = cmd_save_config(payload, config_path, log_path);
+	out_json(res);
+	exit(res.ok ? 0 : 1);
+}
+if (cmd == "status") {
+	out_json(cmd_status(cfg, state_dir, log_path));
+	exit(0);
+}
+if (cmd == "test") {
+	out_json(cmd_test(cfg, state_dir, log_path));
+	exit(0);
+}
+if (cmd == "reconnect") {
+	out_json(cmd_reconnect(cfg, state_dir, log_path));
+	exit(0);
+}
+if (cmd == "reboot") {
+	out_json(cmd_reboot(cfg, state_dir, log_path));
+	exit(0);
+}
+if (cmd == "watchdog-tick") {
+	out_json(cmd_watchdog_tick(cfg, state_dir, log_path));
+	exit(0);
+}
+if (cmd == "daemon") {
+	cmd_daemon(config_path, state_dir, log_path);
+	exit(0);
+}
+
+out_json({ ok: false, error: "unknown command: " + cmd });
+exit(1);

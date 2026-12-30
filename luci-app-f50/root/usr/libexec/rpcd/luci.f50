@@ -1,0 +1,67 @@
+#!/bin/sh
+
+CTL="/usr/libexec/f50-ctl"
+UC="/usr/bin/ucode"
+STATE_DIR="/var/run/f50"
+LOCK_FILE="$STATE_DIR/f50.lock"
+
+run_locked() {
+	mkdir -p "$STATE_DIR"
+	chmod 700 "$STATE_DIR" 2>/dev/null
+	exec flock -x "$LOCK_FILE" "$UC" "$CTL" "$@"
+}
+
+case "$1" in
+	list)
+		cat <<'EOF'
+{
+	"status": {},
+	"test": {},
+	"reconnect": {},
+	"reboot": {},
+	"logs": {},
+	"clear_logs": {},
+	"get_config": {},
+	"save_config": {
+		"main": {},
+		"watchdog": {}
+	}
+}
+EOF
+		;;
+	call)
+		case "$2" in
+			status)
+				run_locked status
+				;;
+			test)
+				run_locked test
+				;;
+			reconnect)
+				run_locked reconnect
+				;;
+			reboot)
+				run_locked reboot
+				;;
+			logs)
+				exec "$UC" "$CTL" logs
+				;;
+			clear_logs)
+				exec "$UC" "$CTL" clear-logs
+				;;
+			get_config)
+				exec "$UC" "$CTL" get-config
+				;;
+			save_config)
+				"$UC" "$CTL" save-config
+				rc=$?
+				[ "$rc" -eq 0 ] && [ -x /etc/init.d/f50-watchdog ] && /etc/init.d/f50-watchdog reload >/dev/null 2>&1
+				exit "$rc"
+				;;
+			*)
+				printf '{"ok":false,"error":"unknown method"}\n'
+				exit 1
+				;;
+		esac
+		;;
+esac
